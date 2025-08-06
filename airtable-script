@@ -1,0 +1,489 @@
+// Updated Calculator Script implementing electrical cabling logic
+// This script consolidates preliminaries, hardware costs, detailed cabling calculations,
+// core metering, other works, and totals. It uses data from the provided tables and
+// selects appropriate cables and protection devices based on the Protection Devices
+// schema. The cabling calculations include branch and supply cabling, lugs and
+// glands, communications hardware and cabling, conduit, cable tray, and other
+// protection. The script also returns a summary of costs per category.
+
+// STEP 1: Preliminaries
+let totalCablingCost = 0;
+let { record: recordId } = input.config();
+let siteTable = base.getTable("Calculator Inputs (per Site)");
+let record = await siteTable.selectRecordAsync(recordId, { fields: siteTable.fields });
+if (!record) throw new Error(`Record ${recordId} not found`);
+const prelimCosts = {
+    "Is Data Logging Required": 1350,
+    "Is a Supply Authority Application Required?": 2000,
+    "Is Traffic Management Required?": 500,
+    "Is Traffic Management Hire Required?": 100,
+    "Is the site in Queensland? (RPEQ Required)": 600
+};
+let prelimJC = 0;
+if ((record.getCellValueAsString("Is Data Logging Required") || "").toLowerCase().trim() === "yes") {
+    prelimJC += prelimCosts["Is Data Logging Required"];
+}
+if ((record.getCellValueAsString("Is a Supply Authority Application Required?") || "").toLowerCase().trim() === "yes") {
+    prelimJC += prelimCosts["Is a Supply Authority Application Required?"];
+}
+if ((record.getCellValueAsString("Is Traffic Management Required?") || "").toLowerCase().trim() === "yes") {
+    prelimJC += prelimCosts["Is Traffic Management Required?"];
+    const charger1Qty = Number(record.getCellValue("Charger Model Quantity")) || 0;
+    const charger2Qty = Number(record.getCellValue("Charger Model 2 Quantity")) || 0;
+    const totalChargers = charger1Qty + charger2Qty;
+    prelimJC += totalChargers * prelimCosts["Is Traffic Management Hire Required?"];
+}
+const state = String(record.getCellValue("State") || "").toUpperCase().trim();
+if (state === "QLD") {
+    prelimJC += prelimCosts["Is the site in Queensland? (RPEQ Required)"];
+}
+
+// STEP 2: Project Management
+const projectManagementAllowancePct = Number(record.getCellValue("Project Management Allowance")) || 0;
+let projectManagementAllowanceCost = 0;
+
+// STEP 3: Engineering
+const engineeringAllowancePct = Number(record.getCellValue("Engineering Allowance")) || 0;
+let engineeringAllowanceCost = 0;
+
+// STEP 4: Hardware Cost
+const cableTable        = base.getTable("Cable Types");
+const chargerTable      = base.getTable("Chargers");
+const switchboardTable  = base.getTable("Switchboards");
+const fittingsTable     = base.getTable("Fittings");
+const hardwareTable     = base.getTable("Hardware / Comms");
+const protectionTable   = base.getTable("Protection Devices");
+
+let siteRecord = await siteTable.selectRecordAsync(recordId, { fields: siteTable.fields });
+if (!siteRecord) throw new Error(`Record with ID ${recordId} not found in Calculator Inputs table`);
+const qty1 = Number(siteRecord.getCellValue("Charger Model Quantity")) || 0;
+const qty2 = Number(siteRecord.getCellValue("Charger Model 2 Quantity")) || 0;
+const numChargers = qty1 + qty2;
+const linkedChargerRecords = siteRecord.getCellValue("Charger Model") || [];
+const chargerQuantity = numChargers;
+const linkedSwitchboard = siteRecord.getCellValue("Switchboard Model") || null;
+const commsConfig = siteRecord.getCellValueAsString("Comms Configuration") || "";
+const mountType = (siteRecord.getCellValueAsString("Mounting Type") || "").trim();
+const mountQty = Number(siteRecord.getCellValue("Mount Quantity")) || 0;
+
+// Mounting cost
+const mountPrices = {
+    "Chargemate Pedestal": 790,
+    "Chargemate Dual Pedestal": 931,
+    "Chargemate Side by Side Pedestal": 1257,
+    "Chargemate Quad Pedestal": 1257,
+    "Schneider AC Pro Pedestal": 529.71,
+    "Schneider Metal Enclosure": 1439.54,
+    "Floor to Ceiling Post": 500,
+};
+let mountingCost = 0;
+if (mountType && mountPrices.hasOwnProperty(mountType)) {
+    mountingCost = mountPrices[mountType] * mountQty;
+}
+// Installation cost for chargers
+const installCost = Number(siteRecord.getCellValue("Installation Cost")) || 0;
+
+// Communications hardware cost (multi-select supported)
+let commsHardwareCost = 0;
+let commsHardwareLabour = 0;
+if (commsConfig && commsConfig.toLowerCase() !== "none") {
+    const hardwareRecords = await hardwareTable.selectRecordsAsync({ fields: hardwareTable.fields });
+    const items = commsConfig.split(",").map(x => x.trim()).filter(Boolean);
+    for (let item of items) {
+        for (let hRec of hardwareRecords.records) {
+            const itemName = hRec.getCellValueAsString("Item Name");
+            if (itemName && itemName.toLowerCase() === item.toLowerCase()) {
+                const unitCost = Number(hRec.getCellValue("Unit Cost")) || 0;
+                const labourPerUnit = Number(hRec.getCellValue("Labour per Unit (hrs)")) || 0;
+                commsHardwareCost  += unitCost;
+                commsHardwareLabour+= labourPerUnit;
+                break;
+            }
+        }
+    }
+}
+
+// Charger hardware cost
+let chargerHardwareCost = 0;
+for (let ref of linkedChargerRecords) {
+    const charger = await chargerTable.selectRecordAsync(ref.id);
+    if (charger) {
+        const price = Number(charger.getCellValue("Charger Price")) || 0;
+        chargerHardwareCost += price * chargerQuantity;
+    }
+}
+
+// Switchboard cost and MCCB cost
+let switchboardBaseCost = 0;
+let switchboardInstallCost = 0;
+let mccbHardwareCost = 0;
+const msbAmpRating = Number(siteRecord.getCellValue("Board Supply Rating (A)")) || 0;
+let totalChargerLoad = 0;
+for (let ref of linkedChargerRecords) {
+    const charger = await chargerTable.selectRecordAsync(ref.id);
+    if (charger) {
+        const chargerRating = Number(charger.getCellValue("Charger Rating (A)")) || 0;
+        totalChargerLoad += chargerRating * chargerQuantity;
+    }
+}
+const designCurrentSite = Math.max(totalChargerLoad, msbAmpRating);
+if (linkedSwitchboard && linkedSwitchboard.id) {
+    const sbRecord = await switchboardTable.selectRecordAsync(linkedSwitchboard.id);
+    if (sbRecord) {
+        switchboardBaseCost = Number(sbRecord.getCellValue("Base Price")) || 0;
+        switchboardInstallCost = Number(sbRecord.getCellValue("Installation Cost")) || 0;
+        const boardRating = Number(sbRecord.getCellValue("Board Rating (A)")) || 0;
+        if (designCurrentSite > boardRating) {
+            const defaultMccbCost = Number(sbRecord.getCellValue("Default MCCB Cost")) || 0;
+            mccbHardwareCost = defaultMccbCost;
+        }
+    }
+}
+const totalSwitchboardCost = switchboardBaseCost + switchboardInstallCost + mccbHardwareCost;
+const totalHardwareCost = chargerHardwareCost + mountingCost + installCost + totalSwitchboardCost;
+
+// Cable selection: choose smallest cable that meets required cores and current capacity
+function chooseCable(cableRecords, requiredCores, requiredCurrent) {
+    // Select the smallest cable (by current capacity) that meets the required number of cores and current.
+    // We use only the "Max Current Air (A)" field since "Max Current Tray" may not exist on all tables.
+    let candidate = null;
+    for (const c of cableRecords.records) {
+        const cores = Number(c.getCellValue("Number of Cores")) || 0;
+        const maxCurrent = Number(c.getCellValue("Max Current Air (A)")) || 0;
+        // Only consider cables with the exact required core count and sufficient current capacity
+        if (cores === requiredCores && maxCurrent >= requiredCurrent) {
+            if (!candidate) {
+                candidate = c;
+            } else {
+                const candidateMaxCurrent = Number(candidate.getCellValue("Max Current Air (A)")) || Infinity;
+                // Choose the cable with the lowest max current that still meets requirements (smaller cross‑section)
+                if (maxCurrent < candidateMaxCurrent) {
+                    candidate = c;
+                }
+            }
+        }
+    }
+    return candidate;
+}
+
+// Protection device selection: match by category, current and poles
+function chooseProtectionDevice(devices, category, requiredCurrent, requiredPoles) {
+    let candidate = null;
+    for (const d of devices.records) {
+        const cat = (d.getCellValueAsString("Device Category") || "").toLowerCase();
+        const ratedCurrent = Number(d.getCellValue("Rated Current (A)")) || 0;
+        const poles = Number(d.getCellValue("Poles")) || 0;
+        if (cat === category.toLowerCase() && ratedCurrent >= requiredCurrent &&
+            (requiredPoles === undefined || poles === requiredPoles)) {
+            if (!candidate || ratedCurrent < (Number(candidate.getCellValue("Rated Current (A)")) || Infinity)) {
+                candidate = d;
+            }
+        }
+    }
+    return candidate;
+}
+
+// Cable cost computation
+function computeCableCosts(cableRec, length) {
+    const unitPrice = Number(cableRec.getCellValue("Price per Metre")) || 0;
+    const labourPerMetre = Number(cableRec.getCellValue("Labour per Metre (hrs)")) || 0;
+    return {
+        materialCost: unitPrice * length,
+        labourHours: labourPerMetre * length
+    };
+}
+
+// Fitting (lugs, glands) cost computation
+function computeFittingCosts(fittingRec, cores, numCables) {
+    const unitCost = Number(fittingRec.getCellValue("Unit Cost")) || 0;
+    const qtyPerCore = Number(fittingRec.getCellValue("Qty Per Core")) || 0;
+    const qtyPerCable = Number(fittingRec.getCellValue("Qty Per Cable")) || 0;
+    const labourPerUnit = Number(fittingRec.getCellValue("Labour per Unit (hrs)")) || 0;
+    const qty = (qtyPerCore * cores + qtyPerCable) * numCables;
+    return {
+        materialCost: unitCost * qty,
+        labourHours: labourPerUnit * qty
+    };
+}
+
+// STEP 5: Cabling Cost calculations
+async function calculateSiteCablingCosts(siteRecord) {
+    const cableTypes  = await cableTable.selectRecordsAsync();
+    const fittings    = await fittingsTable.selectRecordsAsync();
+    const protections = await protectionTable.selectRecordsAsync();
+    const chargers    = await chargerTable.selectRecordsAsync();
+
+    const supplyDistance = Number(siteRecord.getCellValue("Distance from MSB to DB")) || 0;
+    const branchDistance = Number(siteRecord.getCellValue("Average Distance from EV to Chargers (m)")) || 0;
+    const allowanceFactor = 1.1;
+    const labourRate = Number(siteRecord.getCellValue("Electrician Cost ($/hr)")) || 0;
+
+    let totalMaterialCost = 0;
+    let totalLabourHours  = 0;
+    let aggregatedCurrent = 0;
+
+    // Start with communications hardware costs from Step 4
+    totalMaterialCost += commsHardwareCost;
+    totalLabourHours  += commsHardwareLabour;
+
+    // Cost breakdown variables
+    let cost_Cabling_4x1C    = 0, cost_Cabling_4C = 0, cost_Cabling_2C = 0;
+    let cost_Lugs            = 0, cost_Glands            = 0;
+    let cost_CommHardware    = commsHardwareCost;
+    let cost_CommCabling     = 0;
+    let cost_Conduit         = 0;
+    let cost_CableTray       = 0;
+    let cost_RCBOs           = 0;
+    let cost_MCCBs           = 0;
+    let cost_Isolators       = 0;
+    let cost_OtherProtection = 0;
+    let cost_Switchboards    = 0;
+
+    // Iterate through charger groups
+    const chargerGroups = [
+        { refField: "Charger Model", qtyField: "Charger Model Quantity" },
+        { refField: "Charger Model 2", qtyField: "Charger Model 2 Quantity" }
+    ];
+    let totalChargers = 0;
+    for (const group of chargerGroups) {
+        const chargerLinks = siteRecord.getCellValue(group.refField) || [];
+        const quantity     = Number(siteRecord.getCellValue(group.qtyField)) || 0;
+        totalChargers += quantity;
+        if (!chargerLinks || quantity <= 0) continue;
+        for (const link of chargerLinks) {
+            const charger = await chargerTable.selectRecordAsync(link.id);
+            if (!charger) continue;
+            const powerKW = Number(charger.getCellValue("Power (kW)")) || 0;
+            const phases  = Number(charger.getCellValue("Phases")) || 1;
+            const plugs   = Number(charger.getCellValue("Plugs")) || 1;
+            const isDC    = (charger.getCellValueAsString("AC / DC") || "AC").toUpperCase() === "DC";
+            let designCurrent = 0;
+            if (!isDC) {
+                const voltage = phases === 1 ? 230 : 400;
+                designCurrent = (powerKW * 1000) / (voltage * phases);
+            } else {
+                designCurrent = (powerKW * 1000) / 500;
+            }
+            aggregatedCurrent += designCurrent * quantity;
+
+            // RCBOs per charger
+            const rcbo = chooseProtectionDevice(protections, "rcbo", designCurrent, phases);
+            if (rcbo) {
+                const unitCost      = Number(rcbo.getCellValue("Unit Cost")) || 0;
+                const labourPerUnit = Number(rcbo.getCellValue("Labour per Unit (hrs)")) || 0;
+                totalMaterialCost += unitCost * quantity;
+                totalLabourHours  += labourPerUnit * quantity;
+                cost_RCBOs        += unitCost * quantity;
+            }
+
+            // Isolators per charger
+            const isolator = chooseProtectionDevice(protections, "isolator", designCurrent, phases);
+            if (isolator) {
+                const unitCost      = Number(isolator.getCellValue("Unit Cost")) || 0;
+                const labourPerUnit = Number(isolator.getCellValue("Labour per Unit (hrs)")) || 0;
+                totalMaterialCost += unitCost * quantity;
+                totalLabourHours  += labourPerUnit * quantity;
+                cost_Isolators    += unitCost * quantity;
+            }
+
+            // Branch cabling: choose cable based on required cores and design current
+            const requiredCores = isDC ? 1 : (phases === 1 ? 2 : 4);
+            const branchCable = chooseCable(cableTypes, requiredCores, designCurrent);
+            if (!branchCable) throw new Error(`No branch cable found for ${designCurrent.toFixed(1)}A ${requiredCores}C`);
+            const branchLength = quantity * plugs * branchDistance * 2 * allowanceFactor;
+            const branchCosts  = computeCableCosts(branchCable, branchLength);
+            totalMaterialCost += branchCosts.materialCost;
+            totalLabourHours  += branchCosts.labourHours;
+            if (requiredCores === 2) cost_Cabling_2C += branchCosts.materialCost;
+            else if (requiredCores === 4) cost_Cabling_4C += branchCosts.materialCost;
+            else cost_Cabling_4x1C += branchCosts.materialCost;
+
+            // Branch lugs & glands
+            const condCountBranch = Number(branchCable.getCellValue("Number of Cores")) || (requiredCores + 1);
+            const lugRec = fittings.records.find(f => (f.getCellValueAsString("Fitting Type") || "").toLowerCase().includes("lug"));
+            if (lugRec) {
+                const lugCosts = computeFittingCosts(lugRec, condCountBranch, quantity * plugs);
+                totalMaterialCost += lugCosts.materialCost;
+                totalLabourHours  += lugCosts.labourHours;
+                cost_Lugs         += lugCosts.materialCost;
+            }
+            const glandRec = fittings.records.find(f => (f.getCellValueAsString("Fitting Type") || "").toLowerCase().includes("gland"));
+            if (glandRec) {
+                const glandCosts = computeFittingCosts(glandRec, condCountBranch, quantity * plugs);
+                totalMaterialCost += glandCosts.materialCost;
+                totalLabourHours  += glandCosts.labourHours;
+                cost_Glands       += glandCosts.materialCost;
+            }
+        }
+    }
+
+    // Supply cabling: always 4×1C+E
+    {
+        const supplyCurrent = aggregatedCurrent;
+        const supplyCable = chooseCable(cableTypes, 1, supplyCurrent);
+        if (!supplyCable) throw new Error(`No supply cable for ${supplyCurrent.toFixed(1)}A`);
+        const supplyLength = supplyDistance * allowanceFactor;
+        const supplyCosts  = computeCableCosts(supplyCable, supplyLength * 4);
+        totalMaterialCost += supplyCosts.materialCost;
+        totalLabourHours  += supplyCosts.labourHours;
+        cost_Cabling_4x1C += supplyCosts.materialCost;
+
+        // Supply lugs & glands
+        const condCountSupply = Number(supplyCable.getCellValue("Number of Cores")) || 2;
+        const lugRecSupply = fittings.records.find(f => (f.getCellValueAsString("Fitting Type") || "").toLowerCase().includes("lug"));
+        if (lugRecSupply) {
+            const lugCosts = computeFittingCosts(lugRecSupply, condCountSupply, 4);
+            totalMaterialCost += lugCosts.materialCost;
+            totalLabourHours  += lugCosts.labourHours;
+            cost_Lugs         += lugCosts.materialCost;
+        }
+        const glandRecSupply = fittings.records.find(f => (f.getCellValueAsString("Fitting Type") || "").toLowerCase().includes("gland"));
+        if (glandRecSupply) {
+            const glandCosts = computeFittingCosts(glandRecSupply, condCountSupply, 4);
+            totalMaterialCost += glandCosts.materialCost;
+            totalLabourHours  += glandCosts.labourHours;
+            cost_Glands       += glandCosts.materialCost;
+        }
+
+        // MCCB for supply
+        const mccb = chooseProtectionDevice(protections, "mccb", supplyCurrent, 3);
+        if (mccb) {
+            const unitCost = Number(mccb.getCellValue("Unit Cost")) || 0;
+            const labourPerUnit = Number(mccb.getCellValue("Labour per Unit (hrs)")) || 0;
+            totalMaterialCost += unitCost;
+            totalLabourHours  += labourPerUnit;
+            cost_MCCBs        += unitCost;
+        }
+    }
+
+    // Communications cabling
+    const commsCableRec = cableTypes.records.find(c => {
+        const typeName = (c.getCellValueAsString("Cable Size") || c.getCellValueAsString("Name") || "").toLowerCase();
+        return typeName.includes("cat6") || typeName.includes("fibre");
+    });
+    if (commsCableRec) {
+        const commsLength = totalChargers * branchDistance * 2 * allowanceFactor;
+        const commsCosts  = computeCableCosts(commsCableRec, commsLength);
+        totalMaterialCost += commsCosts.materialCost;
+        totalLabourHours  += commsCosts.labourHours;
+        cost_CommCabling += commsCosts.materialCost;
+    }
+
+    // Conduit
+    {
+        const totalBranchLen = totalChargers * branchDistance * 2 * allowanceFactor;
+        const conduitLength = supplyDistance * allowanceFactor + totalBranchLen;
+        const conduitUnitCost = 50;  // approximate unit cost per metre
+        const conduitLabour = 0.2;   // hours per metre
+        const matCost = conduitUnitCost * conduitLength;
+        const labCost = conduitLabour * conduitLength;
+        totalMaterialCost += matCost;
+        totalLabourHours  += labCost;
+        cost_Conduit      += matCost;
+    }
+
+    // Cable tray
+    {
+        const trayLengths = {
+            150: Number(siteRecord.getCellValue("150mm Tray (m)")) || 0,
+            300: Number(siteRecord.getCellValue("300mm Tray (m)")) || 0,
+            450: Number(siteRecord.getCellValue("450mm Tray (m)")) || 0,
+            600: Number(siteRecord.getCellValue("600mm Tray (m)")) || 0,
+        };
+        const trayUnitPrices = {150: 50, 300: 75, 450: 100, 600: 125};
+        const trayLabourPerM = 0.1;
+        for (const size of [150,300,450,600]) {
+            const length = trayLengths[size];
+            const matCost = trayUnitPrices[size] * length;
+            const labCost = trayLabourPerM * length;
+            totalMaterialCost += matCost;
+            totalLabourHours  += labCost;
+            cost_CableTray    += matCost;
+        }
+    }
+
+    // Other protection devices (disabled; field not found in schema)
+    const otherProtRef = null;  // Field not found in schema; disabling other protection
+    if (false) {
+        // Skipped: 'Required Other Protection' not configured in input table
+    }
+
+    // total labour cost and total cost
+    const totalLabourCost = totalLabourHours * labourRate;
+    const totalCost       = totalMaterialCost + totalLabourCost;
+
+    return {
+        totalMaterialCost,
+        totalLabourCost,
+        totalCost,
+        cableBreakdown: {
+            "Electrical Cabling (4×1C+E)": cost_Cabling_4x1C,
+            "Conduit": cost_Conduit,
+            "Lugs": cost_Lugs,
+            "Communications Hardware": cost_CommHardware,
+            "Cable Tray": cost_CableTray,
+            "Glands/Terminations": cost_Glands,
+            "Electrical Cabling (2C+E)": cost_Cabling_2C,
+            "Communications Cabling": cost_CommCabling,
+            "MCCBs": cost_MCCBs,
+            "Isolators": cost_Isolators,
+            "RCBOs": cost_RCBOs,
+            "Electrical Cabling (4C+E)": cost_Cabling_4C,
+            "Other Protection": cost_OtherProtection,
+            "Switchboards": cost_Switchboards
+        }
+    };
+}
+
+// Compute cabling costs and output summary
+if (siteRecord) {
+    const cablingResult = await calculateSiteCablingCosts(siteRecord);
+    totalCablingCost = cablingResult.totalCost;
+    output.set("CablingSummary", {
+        MaterialCost: cablingResult.totalMaterialCost,
+        LabourCost: cablingResult.totalLabourCost,
+        TotalCost: cablingResult.totalCost,
+        CableBreakdown: cablingResult.cableBreakdown
+    });
+} else {
+    output.set("CablingSummary", { error: "No site selected." });
+}
+
+// STEP 6: CORE (Core metering)
+const coreMeteringQty = siteRecord.getCellValueAsString("Is Core Required?") === "Yes" ? 1 : 0;
+const coreCost = coreMeteringQty * 300;
+
+// STEP 8: Other Works (signage, paint, bollards, lighting, wheel stops)
+const signageQty = siteRecord.getCellValueAsString("Is EV Charging Signage Required?") === "Yes" ? numChargers : 0;
+const paintingQty = siteRecord.getCellValueAsString("Is Bay Painting Required?") === "Yes" ? numChargers : 0;
+const bollardsQty = siteRecord.getCellValueAsString("Are Bollards Required?") === "Yes" ? numChargers : 0;
+const wheelStopsQty = siteRecord.getCellValueAsString("Are Wheelstops Required?") === "Yes" ? numChargers : 0;
+const lightingQty = siteRecord.getCellValueAsString("Is Lighting Required?") === "Yes" ? 1 : 0;
+const extrasUnitPrices = {
+    signage: 150,
+    painting: 80,
+    bollards: 200,
+    wheelStops: 100,
+    lighting: 500
+};
+const otherWorksCost = (signageQty * extrasUnitPrices.signage) +
+    (paintingQty * extrasUnitPrices.painting) +
+    (bollardsQty * extrasUnitPrices.bollards) +
+    (wheelStopsQty * extrasUnitPrices.wheelStops) +
+    (lightingQty * extrasUnitPrices.lighting);
+
+// STEP 9: Total Excluding Engineering and PM
+const totalBaseForAllowances = totalHardwareCost + totalCablingCost + coreCost + otherWorksCost + prelimJC;
+projectManagementAllowanceCost = totalBaseForAllowances * projectManagementAllowancePct;
+engineeringAllowanceCost      = totalBaseForAllowances * engineeringAllowancePct;
+
+output.set("Summary", {
+    Preliminaries: prelimJC,
+    ProjectManagement: projectManagementAllowanceCost,
+    Engineering: engineeringAllowanceCost,
+    HardwareCost: totalHardwareCost,
+    CablingCost: totalCablingCost,
+    CORE: coreCost,
+    OtherWorks: otherWorksCost,
+    TotalExclPMEng: totalHardwareCost + totalCablingCost + coreCost + otherWorksCost + prelimJC
+});
