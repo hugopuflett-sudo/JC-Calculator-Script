@@ -59,8 +59,6 @@ if (!siteRecord) throw new Error(`Record with ID ${recordId} not found in Calcul
 const qty1 = Number(siteRecord.getCellValue("Charger Model Quantity")) || 0;
 const qty2 = Number(siteRecord.getCellValue("Charger Model 2 Quantity")) || 0;
 const numChargers = qty1 + qty2;
-const linkedChargerRecords = siteRecord.getCellValue("Charger Model") || [];
-const chargerQuantity = numChargers;
 const linkedSwitchboard = siteRecord.getCellValue("Switchboard Model") || null;
 const commsConfig = siteRecord.getCellValueAsString("Comms Configuration") || "";
 const mountType = (siteRecord.getCellValueAsString("Mounting Type") || "").trim();
@@ -103,13 +101,25 @@ if (commsConfig && commsConfig.toLowerCase() !== "none") {
     }
 }
 
-// Charger hardware cost
+// Charger hardware cost and total charger load
 let chargerHardwareCost = 0;
-for (let ref of linkedChargerRecords) {
-    const charger = await chargerTable.selectRecordAsync(ref.id);
-    if (charger) {
-        const price = Number(charger.getCellValue("Charger Price")) || 0;
-        chargerHardwareCost += price * chargerQuantity;
+let totalChargerLoad = 0;
+const chargerGroups = [
+    { refField: "Charger Model",  qtyField: "Charger Model Quantity" },
+    { refField: "Charger Model 2", qtyField: "Charger Model 2 Quantity" }
+];
+for (const group of chargerGroups) {
+    const refs = siteRecord.getCellValue(group.refField) || [];
+    const qty  = Number(siteRecord.getCellValue(group.qtyField)) || 0;
+    if (!refs.length || qty <= 0) continue;
+    for (const ref of refs) {
+        const charger = await chargerTable.selectRecordAsync(ref.id);
+        if (charger) {
+            const price         = Number(charger.getCellValue("Charger Price")) || 0;
+            const chargerRating = Number(charger.getCellValue("Charger Rating (A)")) || 0;
+            chargerHardwareCost += price * qty;
+            totalChargerLoad    += chargerRating * qty;
+        }
     }
 }
 
@@ -118,14 +128,6 @@ let switchboardBaseCost = 0;
 let switchboardInstallCost = 0;
 let mccbHardwareCost = 0;
 const msbAmpRating = Number(siteRecord.getCellValue("Board Supply Rating (A)")) || 0;
-let totalChargerLoad = 0;
-for (let ref of linkedChargerRecords) {
-    const charger = await chargerTable.selectRecordAsync(ref.id);
-    if (charger) {
-        const chargerRating = Number(charger.getCellValue("Charger Rating (A)")) || 0;
-        totalChargerLoad += chargerRating * chargerQuantity;
-    }
-}
 const designCurrentSite = Math.max(totalChargerLoad, msbAmpRating);
 if (linkedSwitchboard && linkedSwitchboard.id) {
     const sbRecord = await switchboardTable.selectRecordAsync(linkedSwitchboard.id);
@@ -240,10 +242,6 @@ async function calculateSiteCablingCosts(siteRecord) {
     let cost_Switchboards    = 0;
 
     // Iterate through charger groups
-    const chargerGroups = [
-        { refField: "Charger Model", qtyField: "Charger Model Quantity" },
-        { refField: "Charger Model 2", qtyField: "Charger Model 2 Quantity" }
-    ];
     let totalChargers = 0;
     for (const group of chargerGroups) {
         const chargerLinks = siteRecord.getCellValue(group.refField) || [];
